@@ -63,6 +63,7 @@ If the proxy is stopped, it launches Codex with its normal configuration.
 If the proxy accepts the connection but does not answer within 5 seconds, `tcx run` prints a warning and launches Codex through the proxy.
 This happens when heavy CPU load starves the server.
 A command with `--group` requires a running proxy.
+`tcx run` sets `model_catalog_url` to the proxy's `/v1/models`, so the Codex model picker shows the live model list instead of the list built into Codex.
 
 The default configuration path is `~/.config/teamcodex/config.json`.
 Use `--config /absolute/path/config.json` to select another file.

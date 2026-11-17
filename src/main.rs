@@ -538,6 +538,11 @@ fn provider_settings(config: &Config) -> Vec<String> {
         "model_providers.teamcodex.wire_api=\"responses\"".into(),
         "model_providers.teamcodex.requires_openai_auth=false".into(),
         "model_providers.teamcodex.supports_websockets=false".into(),
+        // Without a catalog URL, Codex shows only its bundled model list for a custom provider.
+        format!(
+            "model_providers.teamcodex.model_catalog_url=\"http://{}/v1/models\"",
+            config.listen
+        ),
     ]
 }
 
@@ -564,6 +569,11 @@ mod tests {
                 .any(|value| value == "model_provider=\"teamcodex\"")
         );
         assert_eq!(&args[args.len() - 2..], ["--yolo", "hello"]);
+        assert!(args.iter().any(|value| value
+            == &format!(
+                "model_providers.teamcodex.model_catalog_url=\"http://{}/v1/models\"",
+                config.listen
+            )));
         let interactive = proxied_args(&config, None, vec!["--yolo".into()]).unwrap();
         assert_eq!(interactive.last().unwrap(), "--yolo");
         assert!(!interactive.iter().any(|value| value == "exec"));
