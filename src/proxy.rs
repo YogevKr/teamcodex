@@ -393,9 +393,6 @@ async fn handle(State(app): State<App>, request: Request) -> Response {
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty())
     });
-    if !app.pool.routing_healthy() {
-        return routing_error();
-    }
     let previous = value.get("previous_response_id").and_then(Value::as_str);
     let stream_requested = value.get("stream").and_then(Value::as_bool) == Some(true);
     let pinned = match previous {
@@ -663,7 +660,7 @@ async fn handle(State(app): State<App>, request: Request) -> Response {
                         model,
                     );
                     record["replayed"] = json!(true);
-                    eprintln!("{record}");
+                    crate::log(record);
                     observation.finish("stream_overloaded", None);
                     continue;
                 }
@@ -672,9 +669,6 @@ async fn handle(State(app): State<App>, request: Request) -> Response {
         }
         let source = futures_util::stream::iter(held).chain(source).boxed();
         return relay(status, &headers, source, observation);
-    }
-    if !app.pool.routing_healthy() {
-        return routing_error();
     }
     let (mut response, status, code, retry_after) = refusal_response(
         &app.pool,
@@ -706,33 +700,19 @@ fn log_refusal(
         .iter()
         .filter_map(|&idx| pool.account(idx).map(|a| a.name))
         .collect();
-    eprintln!(
-        "{}",
-        json!({
-            "at": now(), "event": "refused", "status": status, "code": code,
-            "model": model, "tried": tried, "retry_after": retry_after,
-        })
-    );
+    crate::log(json!({
+        "at": now(), "event": "refused", "status": status, "code": code,
+        "model": model, "tried": tried, "retry_after": retry_after,
+    }));
 }
 
 /// Write a JSON record to stderr for a hold that no upstream response caused:
 /// a failed credential fetch, a failed connection, or a rejected token.
 fn log_hold(pool: &Pool, idx: usize, reason: &str, model: &str) {
-    eprintln!(
-        "{}",
-        json!({
-            "at": now(), "account": pool.account(idx).map(|a| a.name),
-            "outcome": reason, "model": model, "hold_until": pool.hold_until(idx, model),
-        })
-    );
-}
-
-fn routing_error() -> Response {
-    error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "routing_storage_unavailable",
-        "Routing state could not be saved; repair storage before restarting the proxy",
-    )
+    crate::log(json!({
+        "at": now(), "account": pool.account(idx).map(|a| a.name),
+        "outcome": reason, "model": model, "hold_until": pool.hold_until(idx, model),
+    }));
 }
 
 enum SendError {
@@ -781,15 +761,12 @@ fn send_failure(
     pool.record(idx, 502, reason, None);
     // Error text and its source chain can contain URLs, credentials, or request data.
     // Emit only fixed categories and numeric timing data, never their Display/Debug text.
-    eprintln!(
-        "{}",
-        json!({
-            "at": now(), "account": pool.account(idx).map(|a| a.name),
-            "status": 502, "outcome": "upstream_outcome_unknown", "reason": reason,
-            "io_kind": io_kind, "elapsed_ms": elapsed_ms,
-            "timeout_seconds": timeout_seconds, "replayed": false,
-        })
-    );
+    crate::log(json!({
+        "at": now(), "account": pool.account(idx).map(|a| a.name),
+        "status": 502, "outcome": "upstream_outcome_unknown", "reason": reason,
+        "io_kind": io_kind, "elapsed_ms": elapsed_ms,
+        "timeout_seconds": timeout_seconds, "replayed": false,
+    }));
     error(
         StatusCode::BAD_GATEWAY,
         "upstream_outcome_unknown",
@@ -937,10 +914,7 @@ fn log_failure(
     code: Option<String>,
     model: &str,
 ) {
-    eprintln!(
-        "{}",
-        failure_record(pool, idx, status, outcome, code, model)
-    );
+    crate::log(failure_record(pool, idx, status, outcome, code, model));
 }
 
 fn failure_record(
@@ -1112,7 +1086,7 @@ impl Observation {
                         &self.model,
                     );
                     record["first_output"] = json!(self.first_output);
-                    eprintln!("{record}");
+                    crate::log(record);
                 }
                 self.finish(outcome, event.get("response"));
                 return retry_at;
@@ -1327,6 +1301,42 @@ pub async fn probe_loop(pool: Arc<Pool>) {
     }
 }
 
+/// Save the routing journal again after a failed save, such as on a full disk.
+/// Requests continue from memory. Notify once when a retry also fails, and once
+/// after the repair.
+pub async fn routing_loop(pool: Arc<Pool>, interval: Duration) {
+    let mut notified = false;
+    loop {
+        tokio::time::sleep(interval).await;
+        if pool.routing_healthy() {
+            continue;
+        }
+        let saver = pool.clone();
+        match tokio::task::spawn_blocking(move || saver.recover_routing()).await {
+            Ok(Ok(Some(since))) => {
+                crate::log(json!({"at": now(), "event": "routing_save_restored", "since": since}));
+                if std::mem::take(&mut notified) {
+                    crate::auth::notify(
+                        &pool.config.notify_command,
+                        "TeamCodex: storage restored",
+                        "Routing state is saved to disk again.",
+                    );
+                }
+            }
+            Ok(Ok(None)) => {}
+            _ if !notified => {
+                notified = true;
+                crate::auth::notify(
+                    &pool.config.notify_command,
+                    "TeamCodex: cannot save routing state",
+                    "Requests continue from memory. Free disk space; do not restart tcx before that.",
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 fn modified(path: &std::path::Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
@@ -1349,16 +1359,14 @@ pub async fn reload_loop(pool: Arc<Pool>, interval: Duration) {
             continue;
         }
         match pool.reload_from_disk() {
-            Ok(summary) => eprintln!(
-                "{}",
+            Ok(summary) => crate::log(
                 json!({"at": now(), "event": "config_reloaded", "added": summary.added,
                     "updated": summary.updated, "removed": summary.removed,
-                    "restart_required": summary.restart_required})
+                    "restart_required": summary.restart_required}),
             ),
             // The message names a fixed category; Config::load emits no paths or values.
-            Err(error) => eprintln!(
-                "{}",
-                json!({"at": now(), "event": "config_reload_failed", "reason": error.to_string()})
+            Err(error) => crate::log(
+                json!({"at": now(), "event": "config_reload_failed", "reason": error.to_string()}),
             ),
         }
     }

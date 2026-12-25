@@ -174,14 +174,12 @@ pub async fn auto(pool: &Arc<Pool>, idx: usize, model: &str, group: Option<&str>
     pool.defer_reset(idx, now() + AUTO_RETRY_SECONDS);
     let name = pool.account(idx).map(|a| a.name).unwrap_or_default();
     match redeem(pool, idx, None, None).await {
-        Ok(outcome) => eprintln!(
-            "{}",
+        Ok(outcome) => crate::log(
             json!({"at": now(), "event": "reset_redeemed", "account": name,
-                "code": outcome.code, "windows_reset": outcome.windows_reset})
+                "code": outcome.code, "windows_reset": outcome.windows_reset}),
         ),
-        Err(error) => eprintln!(
-            "{}",
-            json!({"at": now(), "event": "reset_failed", "account": name, "reason": error.to_string()})
+        Err(error) => crate::log(
+            json!({"at": now(), "event": "reset_failed", "account": name, "reason": error.to_string()}),
         ),
     }
 }

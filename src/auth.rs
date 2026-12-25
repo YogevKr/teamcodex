@@ -211,10 +211,7 @@ pub fn observe_login(pool: &crate::pool::Pool, idx: usize, name: &str, result: &
     } else {
         "login_restored"
     };
-    eprintln!(
-        "{}",
-        serde_json::json!({"at": now(), "event": event, "account": name})
-    );
+    crate::log(serde_json::json!({"at": now(), "event": event, "account": name}));
     let (title, message) = if required {
         (
             "TeamCodex: login required",
@@ -228,7 +225,7 @@ pub fn observe_login(pool: &crate::pool::Pool, idx: usize, name: &str, result: &
 
 /// Run the notify command without a shell, with the title and message as its
 /// last two arguments. Its output is discarded; it has 15 seconds to finish.
-fn notify(argv: &[String], title: &str, message: &str) {
+pub(crate) fn notify(argv: &[String], title: &str, message: &str) {
     let Some((program, args)) = argv.split_first() else {
         return;
     };
@@ -252,10 +249,7 @@ fn notify(argv: &[String], title: &str, message: &str) {
             }
             Err(_) => "not_started",
         };
-        eprintln!(
-            "{}",
-            serde_json::json!({"at": now(), "event": "notify_failed", "outcome": outcome})
-        );
+        crate::log(serde_json::json!({"at": now(), "event": "notify_failed", "outcome": outcome}));
     });
 }
 

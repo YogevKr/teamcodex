@@ -128,7 +128,7 @@ pub async fn log_file_loop(path: PathBuf, interval: Duration) {
         // A failed reopen leaves output on the old file; the next tick tries again.
         #[cfg(unix)]
         if let Ok(true) = reattach(&path, &[libc::STDOUT_FILENO, libc::STDERR_FILENO]) {
-            eprintln!("{}", json!({"at": now(), "event": "log_reopened"}));
+            crate::log(json!({"at": now(), "event": "log_reopened"}));
         }
     }
 }
@@ -202,13 +202,10 @@ pub fn background_priority() -> Option<i32> {
 
 pub fn warn_if_background() {
     if let Some(priority) = background_priority() {
-        eprintln!(
-            "{}",
-            json!({
-                "at": now(), "event": "background_priority", "priority": priority,
-                "hint": "macOS throttles this server; remove ProcessType Background from its LaunchAgent (see tcx launch-agent)",
-            })
-        );
+        crate::log(json!({
+            "at": now(), "event": "background_priority", "priority": priority,
+            "hint": "macOS throttles this server; remove ProcessType Background from its LaunchAgent (see tcx launch-agent)",
+        }));
     }
 }
 

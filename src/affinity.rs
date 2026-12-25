@@ -46,7 +46,8 @@ pub struct Routing {
     sessions: HashMap<String, Record>,
     responses: HashMap<String, Record>,
     journal: Option<Journal>,
-    failed: bool,
+    /// When a save first failed. Bindings stay in memory until `recover` succeeds.
+    unsaved_since: Option<u64>,
 }
 
 impl Routing {
@@ -104,13 +105,10 @@ impl Routing {
         self.journal.is_some()
     }
     pub fn healthy(&self) -> bool {
-        !self.failed
+        self.unsaved_since.is_none()
     }
 
     pub fn get(&self, kind: Kind, key: &str) -> Option<&str> {
-        if self.failed {
-            return None;
-        }
         let map = match kind {
             Kind::Session => &self.sessions,
             Kind::Response => &self.responses,
@@ -139,8 +137,9 @@ impl Routing {
         map.insert(record.key.clone(), record);
     }
 
-    pub fn remember(&mut self, kind: Kind, key: String, account: String) -> Result<()> {
-        ensure!(!self.failed, "routing storage unavailable");
+    /// Bind a key to an account. Memory is the source for routing; the journal
+    /// only restores it after a restart. So a failed save never fails a request.
+    pub fn remember(&mut self, kind: Kind, key: String, account: String) {
         let at = now();
         let map = match kind {
             Kind::Session => &self.sessions,
@@ -151,7 +150,7 @@ impl Routing {
             .get(&key)
             .is_some_and(|r| r.account == account && at < r.at.saturating_add(60))
         {
-            return Ok(());
+            return;
         }
         let record = Record {
             kind,
@@ -159,13 +158,58 @@ impl Routing {
             account,
             at,
         };
-        let result = self.append(&record);
-        if result.is_err() {
-            self.failed = true;
+        self.insert(record.clone());
+        // After a failed append the journal can end in a partial line. Append
+        // nothing more until `recover` replaces the file.
+        if self.unsaved_since.is_none()
+            && let Err(error) = self.append(&record)
+        {
+            self.unsaved_since = Some(at);
+            let io_kind = error
+                .downcast_ref::<std::io::Error>()
+                .map(|e| format!("{:?}", e.kind()));
+            crate::log(serde_json::json!({
+                "at": at, "event": "routing_save_failed", "io_kind": io_kind,
+            }));
         }
-        result?;
-        self.insert(record);
+    }
+
+    /// Save all bindings again after a failed save. Returns the time of that
+    /// failure when this call repaired the journal, or None when it was healthy.
+    pub fn recover(&mut self) -> Result<Option<u64>> {
+        let Some(since) = self.unsaved_since else {
+            return Ok(None);
+        };
+        self.rewrite()?;
+        self.unsaved_since = None;
+        Ok(Some(since))
+    }
+
+    /// Replace the journal with the live bindings.
+    fn rewrite(&mut self) -> Result<()> {
+        let Some(journal) = &mut self.journal else {
+            return Ok(());
+        };
+        let mut compact = Vec::new();
+        for row in self
+            .sessions
+            .values()
+            .chain(self.responses.values())
+            .filter(|r| now() < r.at.saturating_add(TTL))
+        {
+            serde_json::to_writer(&mut compact, row)?;
+            compact.push(b'\n');
+        }
+        storage::atomic_write(&journal.path, &compact)?;
+        journal.file = storage::open_private_append(&journal.path)?;
         Ok(())
+    }
+
+    /// Make each append fail, as on a full disk.
+    #[cfg(test)]
+    pub fn break_journal(&mut self) {
+        let journal = self.journal.as_mut().unwrap();
+        journal.file = File::open(&journal.path).unwrap();
     }
 
     fn append(&mut self, record: &Record) -> Result<()> {
@@ -173,18 +217,8 @@ impl Routing {
             return Ok(());
         };
         if journal.file.metadata()?.len() >= COMPACT_BYTES {
-            let mut compact = Vec::new();
-            for row in self
-                .sessions
-                .values()
-                .chain(self.responses.values())
-                .filter(|r| now() < r.at.saturating_add(TTL))
-            {
-                serde_json::to_writer(&mut compact, row)?;
-                compact.push(b'\n');
-            }
-            storage::atomic_write(&journal.path, &compact)?;
-            journal.file = storage::open_private_append(&journal.path)?;
+            // The new record is already in memory, so the rewrite saves it.
+            return self.rewrite();
         }
         let mut bytes = serde_json::to_vec(record)?;
         bytes.push(b'\n');
@@ -205,12 +239,8 @@ mod tests {
         let key = hash(b"synthetic-session");
         let account = hash(b"synthetic-account");
         let mut routing = Routing::open(&path).unwrap();
-        routing
-            .remember(Kind::Session, key.clone(), account.clone())
-            .unwrap();
-        routing
-            .remember(Kind::Response, hash(b"response"), account.clone())
-            .unwrap();
+        routing.remember(Kind::Session, key.clone(), account.clone());
+        routing.remember(Kind::Response, hash(b"response"), account.clone());
         assert!(Routing::open(&path).is_err(), "one writer per journal");
         drop(routing);
         storage::open_private_append(&path)
@@ -268,9 +298,7 @@ mod tests {
             .file
             .set_len(COMPACT_BYTES)
             .unwrap();
-        routing
-            .remember(Kind::Response, hash(b"fresh"), account)
-            .unwrap();
+        routing.remember(Kind::Response, hash(b"fresh"), account);
         assert!(std::fs::metadata(&path).unwrap().len() < COMPACT_BYTES);
         drop(routing);
         let restored = Routing::open(&path).unwrap();
@@ -312,19 +340,51 @@ mod tests {
     }
 
     #[test]
-    fn failed_writes_block_routing_and_unsafe_files_are_rejected() {
+    fn failed_writes_keep_routing_in_memory_until_recovery() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("routing.jsonl");
+        let account = hash(b"a");
         let mut routing = Routing::open(&path).unwrap();
-        routing.journal.as_mut().unwrap().file = File::open(&path).unwrap();
-        assert!(
-            routing
-                .remember(Kind::Session, hash(b"s"), hash(b"a"))
-                .is_err()
+        assert_eq!(routing.recover().unwrap(), None);
+        routing.remember(Kind::Session, hash(b"before"), account.clone());
+        // A full disk can leave part of the last line in the journal.
+        storage::open_private_append(&path)
+            .unwrap()
+            .write_all(b"{\"kind\":\"ses")
+            .unwrap();
+        routing.break_journal();
+        for key in [b"first", b"later"] {
+            routing.remember(Kind::Session, hash(key), account.clone());
+            assert!(!routing.healthy());
+            assert_eq!(
+                routing.get(Kind::Session, &hash(key)),
+                Some(account.as_str())
+            );
+        }
+        // Storage still fails: the journal cannot be replaced by a file.
+        let real = std::mem::replace(
+            &mut routing.journal.as_mut().unwrap().path,
+            temp.path().to_owned(),
         );
+        assert!(routing.recover().is_err());
         assert!(!routing.healthy());
-        assert!(routing.get(Kind::Session, &hash(b"s")).is_none());
+        routing.journal.as_mut().unwrap().path = real;
+        assert!(routing.recover().unwrap().is_some());
+        assert!(routing.healthy());
+        routing.remember(Kind::Response, hash(b"after"), account.clone());
         drop(routing);
+        let restored = Routing::open(&path).unwrap();
+        for key in [&b"before"[..], b"first", b"later"] {
+            assert!(restored.get(Kind::Session, &hash(key)).is_some());
+        }
+        assert!(restored.get(Kind::Response, &hash(b"after")).is_some());
+    }
+
+    #[test]
+    fn unsafe_files_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routing.jsonl");
+        drop(Routing::open(&path).unwrap());
         #[cfg(unix)]
         {
             use std::os::unix::fs::{PermissionsExt, symlink};

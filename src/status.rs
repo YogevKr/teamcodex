@@ -306,7 +306,7 @@ pub fn render(status: &Value, threshold: f64, now: u64) -> String {
     let need_login = rows.iter().filter(|r| r[1] == "login").count();
     let routing = match status["routing_healthy"].as_bool() {
         Some(true) => "ok",
-        Some(false) => "UNHEALTHY",
+        Some(false) => "NOT SAVED",
         None => "-",
     };
     let mut out = format!(

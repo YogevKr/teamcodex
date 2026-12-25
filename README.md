@@ -109,7 +109,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.yogevkr.teamcodex.pl
 - Response-header quota tracking for API accounts.
 - Account fallback after model access, credential, rate-limit, or connection errors.
 - Retryable responses for transient overloads, with per-model overload holds.
-- Login alerts through a configurable notify command.
+- Login and storage alerts through a configurable notify command.
 - Usage-limit reset credit listing, redemption, and optional automatic redemption.
 - ChatGPT credit balance per account and opt-in credit spending after a usage limit.
 - Terminal, table, and JSON status views.
@@ -140,7 +140,7 @@ Configuration files contain credential references, not credential values.
 | `idle_timeout_seconds` | Upstream response and stream inactivity limit. Default: `300`. |
 | `model_limits` | Map model names to extra quota bucket IDs. |
 | `prices` | Optional per-million-token price estimates. |
-| `notify_command` | Optional command for login alerts. Use an absolute executable path. |
+| `notify_command` | Optional command for login and storage alerts. Use an absolute executable path. |
 | `accounts` | Configured account list. Names must be unique. |
 
 ### Account fields
@@ -315,6 +315,15 @@ An unavailable pinned account returns HTTP 429 when its quota is exhausted.
 An unknown response ID returns HTTP 409 and requires the full conversation history.
 Bindings persist in `<config>.state/routing.jsonl`.
 The journal stores routing hashes and account bindings, not prompts or response text.
+
+A full disk does not stop the proxy:
+
+- When a save fails, bindings stay in memory and requests continue.
+- `tcx status` shows `routing NOT SAVED`, and `routing_healthy` is `false` in the JSON output.
+- The proxy tries to save all bindings again every 30 seconds. No restart is necessary.
+- `notify_command` runs when a retry fails and again after the repair.
+- A restart before the repair loses the unsaved bindings. Those sessions can move to another account.
+- The proxy does not refresh a managed login while it cannot save the new tokens.
 
 ### Usage-limit reset credits
 

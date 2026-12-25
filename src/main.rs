@@ -184,6 +184,11 @@ async fn main() -> Result<()> {
             });
             let probe = tokio::spawn(proxy::probe_loop(pool.clone()));
             let refresh = tokio::spawn(auth::refresh_loop(pool.clone()));
+            let routing = tokio::spawn(proxy::routing_loop(
+                pool.clone(),
+                std::time::Duration::from_secs(30),
+            ));
+            let saved = pool.clone();
             let reload = tokio::spawn(proxy::reload_loop(
                 pool.clone(),
                 std::time::Duration::from_secs(2),
@@ -202,7 +207,10 @@ async fn main() -> Result<()> {
                     result
                 }))
             } else {
-                eprintln!("TeamCodex listening on {}", listener.local_addr()?);
+                teamcodex::log(format_args!(
+                    "TeamCodex listening on {}",
+                    listener.local_addr()?
+                ));
                 None
             };
             let result = axum::serve(listener, app)
@@ -218,6 +226,9 @@ async fn main() -> Result<()> {
             probe.abort();
             refresh.abort();
             reload.abort();
+            routing.abort();
+            // The last chance to save bindings that a full disk kept in memory.
+            let _ = saved.recover_routing();
             if let Some(logs) = logs {
                 logs.abort();
             }

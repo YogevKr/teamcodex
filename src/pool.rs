@@ -454,8 +454,14 @@ impl Pool {
         entries.iter().position(|e| e.binding == binding)
     }
 
+    /// False while bindings are only in memory because a save failed.
     pub fn routing_healthy(&self) -> bool {
         self.state.lock().unwrap().routing.healthy()
+    }
+
+    /// See `Routing::recover`.
+    pub fn recover_routing(&self) -> anyhow::Result<Option<u64>> {
+        self.state.lock().unwrap().routing.recover()
     }
 
     pub fn select(
@@ -468,9 +474,6 @@ impl Pool {
     ) -> Option<Lease> {
         let entries = self.accounts.read().unwrap();
         let mut state = self.state.lock().unwrap();
-        if !state.routing.healthy() {
-            return None;
-        }
         let session =
             session.map(|key| affinity::hash(&serde_json::to_vec(&(model, group, key)).unwrap()));
         let timestamp = now();
@@ -492,13 +495,10 @@ impl Pool {
             .filter(|&idx| entries[idx].account.priority == priority)
             .collect();
         let idx = affinity.or_else(|| least_loaded_candidate(&candidates, &state, timestamp))?;
-        if let Some(key) = session
-            && state
+        if let Some(key) = session {
+            state
                 .routing
-                .remember(RouteKind::Session, key, entries[idx].binding.clone())
-                .is_err()
-        {
-            return None;
+                .remember(RouteKind::Session, key, entries[idx].binding.clone());
         }
         state.sequence += 1;
         let sequence = state.sequence;
@@ -523,11 +523,10 @@ impl Pool {
     ) -> bool {
         let entries = self.accounts.read().unwrap();
         let state = self.state.lock().unwrap();
-        state.routing.healthy()
-            && !self
-                .candidates(&entries, &state, model, group, pinned, tried, now())
-                .0
-                .is_empty()
+        !self
+            .candidates(&entries, &state, model, group, pinned, tried, now())
+            .0
+            .is_empty()
     }
 
     /// Accounts that `select` chooses from, and whether they serve on credits.
@@ -1029,9 +1028,7 @@ impl Pool {
         let mut state = self.state.lock().unwrap();
         let at = now();
         if let Some(id) = response.and_then(|r| r.get("id")).and_then(Value::as_str) {
-            // A completed upstream response cannot be undone. A storage failure
-            // marks routing unhealthy and blocks later requests until recovery.
-            let _ = state.routing.remember(
+            state.routing.remember(
                 RouteKind::Response,
                 affinity::hash(id.as_bytes()),
                 entries[idx].binding.clone(),
