@@ -285,6 +285,14 @@ impl OAuthClient {
             }
             bail!("account refresh is in cooldown");
         }
+        // A refresh rotates the refresh token. If the new one cannot be saved, the
+        // account needs a new login. So prove that storage works before the refresh.
+        if stored.save(path).is_err() {
+            if !rejected && stored.expires_at > now() + 5 {
+                return Ok(stored.token());
+            }
+            bail!("credential storage is unavailable; free disk space");
+        }
         let response = self.tokens(self.client.post(format!("{}/oauth/token", self.issuer)).json(&json!({
             "client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": stored.refresh_token,
         }))).await;
@@ -693,6 +701,41 @@ mod tests {
             assert_eq!(saved.refresh_token, "synthetic-refresh-new");
             assert!(saved.expires_at > now() + 300);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_token_is_not_used_when_storage_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let server = serve(Router::new().route(
+            "/oauth/token",
+            post(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::SERVICE_UNAVAILABLE }
+            }),
+        ))
+        .await;
+        let client = OAuthClient::new(&server.issuer).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("account.json");
+        let previous = stored(now() + 60);
+        previous.save(&path).unwrap();
+        drop(storage::lock(&path.with_extension("lock")).await.unwrap());
+        // A read-only directory rejects the new file, as a full disk does.
+        let mode = |mode| std::fs::set_permissions(temp.path(), PermissionsExt::from_mode(mode));
+        mode(0o500).unwrap();
+        let valid = client.managed(&path, None).await;
+        let rejected = client.managed(&path, Some(&previous.access_token)).await;
+        mode(0o700).unwrap();
+        assert_eq!(valid.unwrap().access_token, previous.access_token);
+        assert!(!login_required(&rejected.err().unwrap()));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            StoredTokens::load(&path).unwrap().refresh_token,
+            previous.refresh_token
+        );
     }
 
     #[tokio::test]
