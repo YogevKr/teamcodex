@@ -65,6 +65,31 @@ This happens when heavy CPU load starves the server.
 A command with `--group` requires a running proxy.
 `tcx run` sets `model_catalog_url` to the proxy's `/v1/models`, so the Codex model picker shows the live model list instead of the list built into Codex.
 
+### Plain `codex`
+
+Codex stores the provider name in each session.
+To open a TeamCodex session with plain `codex`, such as `codex resume`, add the provider to `~/.codex/config.toml`:
+
+```toml
+[model_providers.teamcodex]
+name = "TeamCodex"
+base_url = "http://127.0.0.1:4269/v1"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+model_catalog_url = "http://127.0.0.1:4269/v1/models"
+
+[model_providers.teamcodex.auth]
+command = "tcx"
+args = ["client-token"]
+timeout_ms = 15000
+refresh_interval_ms = 0
+```
+
+Codex runs `tcx client-token` to get the local proxy token, so no environment variable is necessary.
+Remove `env_key` from an older `teamcodex` block. Codex rejects a provider that has both `env_key` and `auth`.
+New sessions still use the default Codex provider. To send them through the proxy, set `model_provider = "teamcodex"` at the top of the file.
+
 The default configuration path is `~/.config/teamcodex/config.json`.
 Use `--config /absolute/path/config.json` to select another file.
 
@@ -392,6 +417,7 @@ tcx reset NAME --list               # List reset credits
 tcx reset NAME [--credit ID]        # Redeem a reset credit
 tcx top-up NAME [--disable]         # Show or turn off credit auto top-up
 tcx codex-config                    # Print Codex provider settings
+tcx client-token | COMMAND          # Give the local proxy token to a command
 tcx run [--group NAME] -- ARGS      # Run Codex through the proxy
 tcx example                         # Print an example configuration
 ```
