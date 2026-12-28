@@ -83,6 +83,10 @@ def main():
             assert forwarded[0] == "exec"
             assert 'model_provider="teamcodex"' in forwarded
             assert forwarded[-2:] == ["--yolo", "hello"]
+            # Plain Codex has no token variable. It gets the token from this command.
+            token = run("client-token")
+            assert token.returncode == 0, token.stderr
+            assert token.stdout == "synthetic-local-proxy-token\n"
         finally:
             server.shutdown()
             server.server_close()

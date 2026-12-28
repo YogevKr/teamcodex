@@ -82,6 +82,8 @@ enum Commands {
     },
     /// Print a Codex provider configuration without changing existing files.
     CodexConfig,
+    /// Print the local proxy token for Codex. Refuses to write to a terminal.
+    ClientToken,
     /// Print a macOS LaunchAgent plist that runs the headless server at login.
     LaunchAgent {
         /// Server log file. Default: ~/Library/Logs/teamcodex/server.log.
@@ -148,7 +150,17 @@ async fn main() -> Result<()> {
     match command {
         Commands::Accounts => login::accounts(&config)?,
         Commands::Check => println!("Configuration valid: {} accounts", config.accounts.len()),
-        Commands::CodexConfig => print!("{}", provider_config(&config)),
+        Commands::CodexConfig => print!(
+            "{}",
+            provider_config(&config, &token_command("tcx".into(), &path)?)
+        ),
+        Commands::ClientToken => {
+            ensure!(
+                !std::io::stdout().is_terminal(),
+                "refusing to print the proxy token to a terminal"
+            );
+            println!("{}", config.client_token()?);
+        }
         Commands::Server { headless, log_file } => {
             ensure!(
                 !config.accounts.is_empty(),
@@ -289,7 +301,7 @@ async fn main() -> Result<()> {
             return top_up(&config, &name, disable).await;
         }
         Commands::Run { group, args } => {
-            return run_codex(&config, group.as_deref(), args).await;
+            return run_codex(&config, &path, group.as_deref(), args).await;
         }
         Commands::Example | Commands::Login { .. } | Commands::LaunchAgent { .. } => {
             unreachable!()
@@ -403,7 +415,12 @@ async fn reset_account(
     Ok(())
 }
 
-async fn run_codex(config: &Config, group: Option<&str>, args: Vec<String>) -> Result<()> {
+async fn run_codex(
+    config: &Config,
+    path: &std::path::Path,
+    group: Option<&str>,
+    args: Vec<String>,
+) -> Result<()> {
     if let Some(group) = group {
         ensure!(
             config
@@ -466,8 +483,17 @@ async fn run_codex(config: &Config, group: Option<&str>, args: Vec<String>) -> R
                 );
             }
         }
+        let program = service::stable_program(&std::env::current_exe()?)
+            .to_str()
+            .context("the tcx path must be UTF-8")?
+            .to_owned();
         command
-            .args(proxied_args(config, group, args)?)
+            .args(proxied_args(
+                config,
+                &token_command(program, path)?,
+                group,
+                args,
+            )?)
             .env(&config.client_token_env, token);
     }
     #[cfg(unix)]
@@ -498,6 +524,7 @@ fn load_note() -> String {
 
 fn proxied_args(
     config: &Config,
+    token_command: &TokenCommand,
     group: Option<&str>,
     mut args: Vec<String>,
 ) -> Result<Vec<String>> {
@@ -520,7 +547,7 @@ fn proxied_args(
         args.remove(prefix);
         output.push("exec".to_owned());
     }
-    let mut settings = provider_settings(config);
+    let mut settings = provider_settings(config, token_command);
     if let Some(group) = group {
         settings.push(format!(
             "model_providers.teamcodex.http_headers.x-tcx-group={}",
@@ -534,7 +561,28 @@ fn proxied_args(
     Ok(output)
 }
 
-fn provider_settings(config: &Config) -> Vec<String> {
+/// The command that Codex runs to get the proxy token. A session that starts
+/// without `tcx run`, such as `codex resume`, has no token variable.
+struct TokenCommand {
+    program: String,
+    args: Vec<String>,
+}
+
+fn token_command(program: String, config_path: &std::path::Path) -> Result<TokenCommand> {
+    let config_path = config_path
+        .to_str()
+        .context("the configuration path must be UTF-8")?;
+    Ok(TokenCommand {
+        program,
+        args: vec![
+            "--config".into(),
+            config_path.to_owned(),
+            "client-token".into(),
+        ],
+    })
+}
+
+fn provider_settings(config: &Config, token_command: &TokenCommand) -> Vec<String> {
     vec![
         "model_provider=\"teamcodex\"".into(),
         "model_providers.teamcodex.name=\"TeamCodex\"".into(),
@@ -543,9 +591,17 @@ fn provider_settings(config: &Config) -> Vec<String> {
             config.listen
         ),
         format!(
-            "model_providers.teamcodex.env_key={}",
-            serde_json::to_string(&config.client_token_env).unwrap()
+            "model_providers.teamcodex.auth.command={}",
+            serde_json::to_string(&token_command.program).unwrap()
         ),
+        format!(
+            "model_providers.teamcodex.auth.args={}",
+            serde_json::to_string(&token_command.args).unwrap()
+        ),
+        // The Codex default of 5 s is too short on a host with a high CPU load.
+        "model_providers.teamcodex.auth.timeout_ms=15000".into(),
+        // The token does not expire. Codex runs the command again only after a 401.
+        "model_providers.teamcodex.auth.refresh_interval_ms=0".into(),
         "model_providers.teamcodex.wire_api=\"responses\"".into(),
         "model_providers.teamcodex.requires_openai_auth=false".into(),
         "model_providers.teamcodex.supports_websockets=false".into(),
@@ -557,8 +613,8 @@ fn provider_settings(config: &Config) -> Vec<String> {
     ]
 }
 
-fn provider_config(config: &Config) -> String {
-    provider_settings(config).join("\n") + "\n"
+fn provider_config(config: &Config, token_command: &TokenCommand) -> String {
+    provider_settings(config, token_command).join("\n") + "\n"
 }
 
 #[cfg(test)]
@@ -568,8 +624,10 @@ mod tests {
     #[test]
     fn yolo_exec_keeps_provider_and_yolo_in_exec_parser() {
         let config = Config::local(std::path::Path::new("/tmp/tcx-test/config.json"));
+        let token = token_command("/opt/tcx".into(), "/tmp/tcx-test/config.json".as_ref()).unwrap();
         let args = proxied_args(
             &config,
+            &token,
             None,
             vec!["--yolo".into(), "exec".into(), "hello".into()],
         )
@@ -585,8 +643,21 @@ mod tests {
                 "model_providers.teamcodex.model_catalog_url=\"http://{}/v1/models\"",
                 config.listen
             )));
-        let interactive = proxied_args(&config, None, vec!["--yolo".into()]).unwrap();
+        let interactive = proxied_args(&config, &token, None, vec!["--yolo".into()]).unwrap();
         assert_eq!(interactive.last().unwrap(), "--yolo");
         assert!(!interactive.iter().any(|value| value == "exec"));
+    }
+
+    #[test]
+    fn provider_gets_its_token_from_a_command_not_the_environment() {
+        let config = Config::local(std::path::Path::new("/tmp/tcx-test/config.json"));
+        let token = token_command("tcx".into(), "/tmp/tcx-test/config.json".as_ref()).unwrap();
+        let text = provider_config(&config, &token);
+        // Codex rejects a provider that has both `env_key` and `auth`.
+        assert!(!text.contains("env_key"));
+        assert!(text.contains("model_providers.teamcodex.auth.command=\"tcx\"\n"));
+        assert!(text.contains(
+            "model_providers.teamcodex.auth.args=[\"--config\",\"/tmp/tcx-test/config.json\",\"client-token\"]\n"
+        ));
     }
 }
